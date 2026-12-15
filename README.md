@@ -1,6 +1,6 @@
-# morphe-builds (private)
+# morphe-builds
 
-Personal Morphe-patched APKs, built by GitHub Actions and installed/updated on the phone by Obtainium.
+Personal Morphe-patched APKs, built by GitHub Actions and installed/updated on my phone by Obtainium. Not an official distribution; patch your own apps with [Morphe](https://morphe.software/).
 
 - Builder: [j-hc/revanced-magisk-module](https://github.com/j-hc/revanced-magisk-module) (template copy, see `CONFIG.md`).
 - Apps and patch exclusions: `config.toml` (mirrors the Morphe Manager selections exported 2026-12-15).
