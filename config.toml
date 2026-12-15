@@ -45,8 +45,8 @@ build-mode = "apk"
 patches-source = "SysAdminDoc/Hushfacebook"
 rv-brand = "Hush"
 arch = "arm64-v8a"
-dpi = "nodpi anydpi 120-640dpi"
-apkmirror-dlurl = "https://www.apkmirror.com/apk/facebook-2/facebook/"
+# APKMirror blocks CI (Cloudflare JS challenge); APKPure by exact arm64 versionCode, Meta signature checked via sig.txt
+apkpure-dlurl = "com.facebook.katana"
 excluded-patches = """\
   'Friends no longer on your list' \
   'Save files to Downloads' \
@@ -58,8 +58,7 @@ build-mode = "apk"
 patches-source = "crimera/piko"
 rv-brand = "Piko"
 arch = "arm64-v8a"
-dpi = "nodpi anydpi 120-640dpi"
-apkmirror-dlurl = "https://www.apkmirror.com/apk/instagram/instagram-instagram/"
+apkpure-dlurl = "com.instagram.android"
 excluded-patches = """\
   'Disable screenshot detection' \
   'Make ephemeral media permanent' \
