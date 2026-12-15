@@ -5,7 +5,7 @@ CWD=$(pwd)
 TEMP_DIR="temp"
 BIN_DIR="bin"
 BUILD_DIR="build"
-DL_SRCS=("direct" "archive" "apkmirror")
+DL_SRCS=("direct" "archive" "apkmirror" "apkpure")
 
 if [ "${GH_TOKEN-}" ]; then GH_HEADER="Authorization: token ${GH_TOKEN}"; else GH_HEADER=; fi
 if [ "${GH_REPO-}" ]; then GITHUB_REPOSITORY="${GH_REPO}"; fi
@@ -587,6 +587,56 @@ dl_direct() {
 get_direct_vers() { cut -d- -f2 <<<"$__DIRECT_APKNAME__"; }
 get_direct_pkg_name() { cut -d- -f1 <<<"$__DIRECT_APKNAME__"; }
 get_direct_resp() { __DIRECT_APKNAME__=$(awk -F/ '{print $NF}' <<<"$1"); }
+# --------------------------------------------------
+
+# -------------------- apkpure --------------------
+# apkpure-dlurl = package name. The exact versionCode for the requested version/arch is taken from
+# the patch source's own patches-list.json (at the release tag in use). The XAPK is repacked as an
+# apkm-style bundle (base.apk + splits) so the normal flow verifies base.apk against sig.txt and merges it.
+get_apkpure_resp() { __APKPURE_PKG__=${1##*/}; }
+get_apkpure_pkg_name() { echo "$__APKPURE_PKG__"; }
+get_apkpure_vers() { return 1; }
+apkpure_vercode() {
+	local pkg=$1 version=$2 arch=$3 src=${args[patches_src]-} ptver list key
+	[ -n "$src" ] || return 1
+	ptver=$(basename "${args[ptjar]}")
+	ptver=${ptver#patches-}
+	ptver=${ptver%.*}
+	list=$(gh_req "https://raw.githubusercontent.com/${src}/v${ptver}/patches-list.json" -) || return 1
+	case "$arch" in arm-v7a) key=ARMEABI_V7A ;; *) key=ARM64_V8A ;; esac
+	jq -e -r --arg p "$pkg" --arg v "$version" --arg k "$key" '
+		[.patches[] | ((.compatibility // []) + (if (.compatiblePackages | type) == "array" then .compatiblePackages else [] end))[]
+		| select(.packageName == $p) | .targets[]? | select(.version == $v) | .versionCodes[$k]? | select(. != null)] | first' <<<"$list"
+}
+dl_apkpure() {
+	local version=$2 output=$3 arch=$4
+	local pkg=$__APKPURE_PKG__ vc tmp want f
+	if ! vc=$(apkpure_vercode "$pkg" "$version" "$arch"); then
+		epr "apkpure: no versionCode listed for $pkg $version ($arch)"
+		return 1
+	fi
+	pr "apkpure: $pkg $version versionCode $vc"
+	tmp="${output}-xapk"
+	rm -rf "$tmp" && mkdir -p "$tmp"
+	req "https://d.apkpure.com/b/XAPK/${pkg}?versionCode=${vc}" "$tmp/app.xapk" || return 1
+	(cd "$tmp" && unzip -q -o app.xapk '*.apk' && rm -f app.xapk) || return 1
+	if [ ! -f "$tmp/${pkg}.apk" ]; then
+		epr "apkpure: base apk missing in xapk"
+		return 1
+	fi
+	mv "$tmp/${pkg}.apk" "$tmp/base.apk"
+	want=arm64-v8a
+	if [ "$arch" = arm-v7a ]; then want=armeabi-v7a; fi
+	if [ "$arch" != all ]; then
+		if ! for f in "$tmp"/*.apk; do unzip -l "$f"; done | grep -q "lib/${want}/"; then
+			epr "apkpure: bundle for $pkg $version has no ${want} native libs, refusing"
+			return 1
+		fi
+	fi
+	(cd "$tmp" && zip -q -0 "../$(basename "$output").apkm" ./*.apk) || return 1
+	rm -rf "$tmp"
+	merge_splits "${output}.apkm" "$output"
+}
 # --------------------------------------------------
 
 patch_apk() {
