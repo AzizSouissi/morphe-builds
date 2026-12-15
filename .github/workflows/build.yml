@@ -1,13 +1,11 @@
-name: Build Modules
+name: Build APKs
 on:
   workflow_call:
-    inputs:
-      from_ci:
-        type: boolean
-        required: false
-        default: true
-
   workflow_dispatch:
+
+concurrency:
+  group: build
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -25,34 +23,19 @@ jobs:
           fetch-depth: 0
           submodules: true
 
-      - name: Check alternative repo env
-        env:
-          GH_TOKEN_ALT: ${{ secrets.GH_TOKEN_ALT }}
-          REPO_ALT: ${{ vars.REPO_ALT }}
-        run: |
-          if [[ -n "$GH_TOKEN_ALT" && -n "$REPO_ALT" ]]; then
-            echo "Release repository: $REPO_ALT"
-          elif [[ -z "$GH_TOKEN_ALT" && -z "$REPO_ALT" ]]; then
-            :
-          else
-            echo "::error::GH_TOKEN_ALT and REPO_ALT must either both be configured or both be absent."
-            exit 1
-          fi
-
-      - name: Get next version code
+      - name: Get next build number
         id: next_ver_code
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN_ALT || secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ vars.REPO_ALT || github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG=$(gh release list -L 1 | awk -F '\t' '{print $3}')
-          if [ -z "$TAG" ]; then TAG=0; fi
-          echo "NEXT_VER_CODE=$((TAG + 1))" >> $GITHUB_OUTPUT
+          N=$(gh release list -L 300 --json tagName -q '.[].tagName' | grep -oE '[0-9]+$' | sort -n | tail -1 || true)
+          echo "NEXT_VER_CODE=$(( ${N:-0} + 1 ))" >> "$GITHUB_OUTPUT"
 
-      - name: Build modules/APKs
+      # Patching runs third-party patch code, so it signs with the builder's throwaway key.
+      # The personal key is never present while patches run.
+      - name: Build APKs
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN_ALT || secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ vars.REPO_ALT || github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEXT_VER_CODE: ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}
         run: |
           CFG=config.toml
@@ -67,6 +50,38 @@ jobs:
           fi
           ./build.sh "$CFG"
 
+      - name: Re-sign with personal Morphe key and verify
+        env:
+          KS_B64: ${{ secrets.MORPHE_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.MORPHE_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.MORPHE_KEY_ALIAS }}
+          EXPECTED: ${{ vars.EXPECTED_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ] || [ -z "$EXPECTED" ]; then
+            echo "::error::Signing secrets/variables are missing"; exit 1
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "Using build-tools $BT"
+          KS="$RUNNER_TEMP/personal.p12"
+          trap 'rm -f "$KS"' EXIT
+          (umask 077; printf '%s' "$KS_B64" | base64 -d > "$KS")
+          rm -f build/*.zip
+          shopt -s nullglob
+          apks=(build/*.apk)
+          [ ${#apks[@]} -gt 0 ] || { echo "::error::no APKs built"; exit 1; }
+          for apk in "${apks[@]}"; do
+            "$BT/zipalign" -f -P 16 4 "$apk" "$apk.aligned"
+            mv -f "$apk.aligned" "$apk"
+            "$BT/apksigner" sign --ks "$KS" --ks-type PKCS12 --ks-key-alias "$KS_ALIAS" \
+              --ks-pass env:KS_PASS --key-pass env:KS_PASS --v4-signing-enabled false "$apk"
+            certs=$("$BT/apksigner" verify --print-certs "$apk" | grep 'certificate SHA-256 digest' | awk '{print $NF}' | sort -u)
+            if [ "$certs" != "$EXPECTED" ]; then
+              echo "::error::$apk is not signed only by the expected key (got: $certs)"; exit 1
+            fi
+            echo "OK  $(basename "$apk")  signer=$certs"
+          done
+
       - name: Get output
         id: get_output
         run: |
@@ -76,98 +91,37 @@ jobs:
           echo "${DELIM}" >> "$GITHUB_OUTPUT"
           cp -f build.md build.tmp
 
-      - name: Upload release
+      # One release per app (tag <app>-<build>) so Obtainium can follow each app separately.
+      - name: Upload per-app releases
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN_ALT || secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ vars.REPO_ALT || github.repository }}
-          TAG: ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NUM: ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}
           BODY: ${{ steps.get_output.outputs.BUILD_LOG }}
         run: |
-          ls -lh ./build/*
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "Release" --notes "$BODY"
-            gh release upload "$TAG" ./build/* --clobber
-          else
-            gh release create "$TAG" ./build/* --title "Release" --notes "$BODY"
-          fi
+          set -euo pipefail
+          for apk in build/*.apk; do
+            f=$(basename "$apk" .apk)
+            app=${f%%-v[0-9]*}
+            ver=${f#"$app"-v}; ver=${ver%-all}; ver=${ver%-arm64-v8a}; ver=${ver%-arm-v7a}
+            tag="${app}-${NUM}"
+            gh release create "$tag" "$apk" --title "$app $ver (build $NUM)" --notes "$BODY"
+            echo "Released $tag"
+            # keep the 3 newest releases per app as rollback points
+            gh release list -L 300 --json tagName -q '.[].tagName' | grep -E "^${app}-[0-9]+$" \
+              | awk -F- '{print $NF" "$0}' | sort -n | cut -d' ' -f2 | head -n -3 \
+              | xargs -r -I{} gh release delete {} --yes --cleanup-tag
+          done
 
-      - name: Update modules changelog and update json
-        id: update_config
+      - name: Save build state
         run: |
           git checkout -f update || git switch --discard-changes --orphan update
           cp -f build.tmp build.md
-          get_update_json() {
-            echo "{
-            \"version\": \"$1\",
-            \"versionCode\": ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }},
-            \"zipUrl\": \"$2\",
-            \"changelog\": \"https://raw.githubusercontent.com/$GITHUB_REPOSITORY/update/build.md\"
-          }"
-          }
-
-          cd build || { echo "build folder not found"; exit 1; }
-          for OUTPUT in *module*.zip; do
-            [ "$OUTPUT" = "*module*.zip" ] && continue
-            ZIP_S=$(unzip -p "$OUTPUT" module.prop)
-            if ! UPDATE_JSON=$(echo "$ZIP_S" | grep updateJson); then continue; fi
-            UPDATE_JSON="${UPDATE_JSON##*/}"
-            VER=$(echo "$ZIP_S" | grep version=)
-            VER="${VER##*=}"
-            DLURL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}/${OUTPUT}"
-            get_update_json "$VER" "$DLURL" >"../$UPDATE_JSON"
-          done
-          cd ..
-
-          find . -name "*-update.json" | grep . || : >dummy-update.json
-
-      - name: Commit module json changes
-        run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          git add build.md *-update.json
-
+          git add build.md
           if ! git diff --cached --quiet; then
-            git commit -m "Bump version ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}"
+            git commit -m "Build ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}"
             git push origin HEAD:update
           else
             echo "no changes!"
           fi
-
-      - name: Report to Telegram
-        env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-        if: env.TG_TOKEN != null
-        run: |
-          cd build || { echo "build folder not found"; exit 1; }
-
-          TG_CHAT="@rvc_magisk"
-          NL=$'\n'
-          APKS=""
-          MODULES=""
-          for OUTPUT in *; do
-            DL_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}/${OUTPUT}"
-            if [[ $OUTPUT = *.apk ]]; then
-              APKS+="${NL}📦[${OUTPUT}](${DL_URL})"
-            elif [[ $OUTPUT = *.zip ]]; then
-              MODULES+="${NL}📦[${OUTPUT}](${DL_URL})"
-            fi
-          done
-          if [ -n "$MODULES" ]; then
-            MODULES="Modules:${NL}${MODULES#"$NL"}"
-            if [ -n "$APKS" ]; then MODULES+=${NL}${NL}; fi
-          fi
-          if [ -n "$APKS" ]; then APKS="APKs:${NL}${APKS#"$NL"}"; fi
-
-          BODY="$(cat ../build.md)"
-          MSG="*New build!*
-
-          ${BODY}
-
-          *▼ Download Links:*
-          ${MODULES}${APKS}
-          "
-          echo "'$MSG'"
-          MSG=${MSG:0:9450}
-          POST="https://api.telegram.org/bot${TG_TOKEN}/sendMessage"
-          curl -X POST --data-urlencode "parse_mode=Markdown" --data-urlencode "disable_web_page_preview=true" --data-urlencode "text=${MSG}" --data-urlencode "chat_id=${TG_CHAT}" "$POST"

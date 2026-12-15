@@ -2,7 +2,8 @@ name: CI
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 16 * * *"
+    - cron: "23 5 * * *"
+    - cron: "23 17 * * *"
 
 jobs:
   check:

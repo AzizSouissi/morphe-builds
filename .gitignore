@@ -7,3 +7,9 @@ test*
 build.md
 cmpr
 *-temporary-files
+
+# never commit personal keys
+*.p12
+*.jks
+!ks-p12.keystore
+config.json
