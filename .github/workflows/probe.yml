@@ -1,0 +1,19 @@
+name: Probe download sources (temporary)
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          V=v2.4.2; F=curl-impersonate-$V.x86_64-linux-gnu.tar.gz
+          curl -fsSL -o $F "https://github.com/lexiforest/curl-impersonate/releases/download/$V/$F"
+          echo "e188d0f777afe0f084371d51363fc5afa75d4131855b4cd465ff2ac5712829c3  $F" | sha256sum -c -
+          mkdir ci && tar xzf $F -C ci
+          for p in curl_chrome154 curl_chrome131 curl_chrome131_android curl_firefox144 curl_firefox160 curl_safari172_ios curl_edge101; do
+            for u in https://www.apkmirror.com/apk/instagram/instagram-instagram/ https://www.apkmirror.com/ ; do
+              printf "%-24s %-60s " $p $u; ci/$p -s -o /dev/null -w "%{http_code}\n" "$u" || echo fail
+            done
+          done
+          for u in https://apkpure.com/instagram/com.instagram.android/versions https://d.apkpure.com/b/XAPK/com.instagram.android?version=latest https://en.uptodown.com/android/instagram https://apkcombo.com/instagram/com.instagram.android/ ; do
+            printf "%-24s %-60s " chrome154 $u; ci/curl_chrome154 -s -o /dev/null -w "%{http_code}\n" "$u" || echo fail
+          done
